@@ -203,6 +203,113 @@ CREATE INDEX IF NOT EXISTS idx_ticket_boxes_status
 CREATE UNIQUE INDEX IF NOT EXISTS uq_ticket_box_active
     ON ticket_boxes(box_code)
     WHERE status IN ('LOCKED', 'DELIVERED');
+
+-- ==================================================================
+-- 月结计费（只读借还记录，绝不回写库存/原票）
+-- ==================================================================
+
+-- 调度计费更正：晚录入还箱后，对“已收回票内单箱”确认实际归还时间。
+-- 只影响计费口径，不修改 ticket_boxes / pickup_tickets / boxes。
+-- 新更正会把同一票同一箱的旧更正置为已取代（superseded_by_id），
+-- 保留完整审计轨迹。correction_no 业务唯一，重试不重复生效。
+CREATE TABLE IF NOT EXISTS billing_corrections (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    correction_no      TEXT NOT NULL UNIQUE,
+    customer_code      TEXT NOT NULL,
+    ticket_id          TEXT NOT NULL REFERENCES pickup_tickets(id),
+    reservation_id     TEXT NOT NULL REFERENCES customer_reservations(id),
+    box_code           TEXT NOT NULL,
+    delivered_at       TEXT NOT NULL,
+    system_returned_at TEXT NOT NULL,
+    actual_returned_at TEXT NOT NULL,
+    reason             TEXT NOT NULL,
+    actor              TEXT,
+    superseded_by_id   INTEGER,
+    created_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_billing_corrections_customer
+    ON billing_corrections(customer_code, created_at);
+CREATE INDEX IF NOT EXISTS idx_billing_corrections_active
+    ON billing_corrections(ticket_id, box_code, superseded_by_id);
+
+-- 已出账单：每客户每服务月至多一张，重复关账直接返回原账单。
+CREATE TABLE IF NOT EXISTS billing_bills (
+    id                    TEXT PRIMARY KEY,
+    customer_code         TEXT NOT NULL,
+    service_month         TEXT NOT NULL,           -- YYYY-MM（UTC 自然月）
+    period_start          TEXT NOT NULL,
+    period_end            TEXT NOT NULL,
+    status                TEXT NOT NULL CHECK (status IN ('ISSUED', 'CLOSED')),
+    total_box_days        INTEGER NOT NULL,
+    free_box_days         INTEGER NOT NULL,
+    billable_box_days     INTEGER NOT NULL,
+    gross_amount_cents    INTEGER NOT NULL,
+    discount_amount_cents INTEGER NOT NULL,
+    original_amount_cents INTEGER NOT NULL,
+    adjustment_cents      INTEGER NOT NULL,
+    total_amount_cents    INTEGER NOT NULL,
+    created_at            TEXT NOT NULL,
+    UNIQUE (customer_code, service_month)
+);
+CREATE INDEX IF NOT EXISTS idx_billing_bills_customer
+    ON billing_bills(customer_code, service_month);
+
+-- 账单原始费用明细：按原取箱票的每只箱，含免费箱日如何分配。
+CREATE TABLE IF NOT EXISTS billing_bill_lines (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    bill_id               TEXT NOT NULL REFERENCES billing_bills(id),
+    ticket_id             TEXT NOT NULL,
+    reservation_id        TEXT NOT NULL,
+    reservation_no        TEXT,
+    box_code              TEXT NOT NULL,
+    delivered_at          TEXT,
+    billing_returned_at   TEXT,
+    system_returned_at    TEXT,
+    return_source         TEXT,
+    correction_no         TEXT,
+    box_days              INTEGER NOT NULL,
+    free_days             INTEGER NOT NULL,
+    billable_days         INTEGER NOT NULL,
+    gross_amount_cents    INTEGER NOT NULL,
+    discount_cents        INTEGER NOT NULL,
+    amount_cents          INTEGER NOT NULL,
+    occupied_dates        TEXT NOT NULL,
+    free_dates            TEXT NOT NULL,
+    paid_dates            TEXT NOT NULL,
+    detail_json           TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_billing_bill_lines_bill
+    ON billing_bill_lines(bill_id);
+CREATE INDEX IF NOT EXISTS idx_billing_bill_lines_key
+    ON billing_bill_lines(bill_id, ticket_id, box_code);
+
+-- 已关账月份发生计费更正后的历史差额。差额先挂在客户最早尚未关账
+-- 的月份（target_month），随该月关账一次性入账；同一原服务月多次更正
+-- 时按“当前已入账金额”计算增量净差，允许为负。
+CREATE TABLE IF NOT EXISTS billing_adjustments (
+    id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+    customer_code          TEXT NOT NULL,
+    target_month           TEXT NOT NULL,          -- 最早未关账月
+    original_month         TEXT NOT NULL,          -- 原服务月
+    original_bill_id       TEXT NOT NULL REFERENCES billing_bills(id),
+    ticket_id              TEXT NOT NULL,
+    reservation_id         TEXT,
+    reservation_no         TEXT,
+    box_code               TEXT NOT NULL,
+    previous_amount_cents  INTEGER NOT NULL DEFAULT 0,
+    new_amount_cents       INTEGER NOT NULL DEFAULT 0,
+    delta_cents            INTEGER NOT NULL,
+    correction_id          INTEGER REFERENCES billing_corrections(id),
+    correction_no          TEXT,
+    reason                 TEXT,
+    status                 TEXT NOT NULL CHECK (status IN ('PENDING', 'ISSUED')),
+    bill_id                TEXT REFERENCES billing_bills(id),
+    created_at             TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_billing_adjustments_target
+    ON billing_adjustments(customer_code, target_month, status);
+CREATE INDEX IF NOT EXISTS idx_billing_adjustments_original
+    ON billing_adjustments(customer_code, original_month);
 """
 
 # 旧库 boxes 的 CHECK 不含新借箱状态；SQLite 不能直接改 CHECK，

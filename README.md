@@ -113,19 +113,114 @@ curl -X POST localhost:8000/api/station/tickets/PT-xxxx/return \
   -d '{"box_codes":["B1"]}'
 ```
 
+## 客户周转箱占用费月结（新增，不接支付）
+
+调度按客户结算周转箱占用费。计费**只读**既有借还记录
+（`ticket_boxes` / `pickup_tickets` / `customer_reservations`），
+不修改借还票、不把计费时间写回库存。实现集中在 `app/billing.py`。
+
+### 计费口径
+
+| 需求 | 实现方式 |
+| --- | --- |
+| 按原取箱票上的每只箱计费 | 以 `ticket_boxes` 的 `(ticket_id, box_code)` 为计费单元；明细带预约号、票号、箱号 |
+| 从实际交付到实际收回，全按 UTC | 交付取 `delivered_at`，归还取更正后的实际归还时间或 `returned_at`，均转 UTC |
+| 自然日只要存在非零占用就计 1 个箱日 | `_dates_in_interval` 取 `[start, end)` 覆盖的 UTC 日期 |
+| 正好零点还箱不计还箱当天 | 右开区间：`end` 为午夜时，`end - 1µs` 落在前一天 |
+| 未归还的箱算到服务月结束 | 无归还时间时占用截止到月末（`period_end` 为右开） |
+| 分批还箱按各箱自己的实收时间 | 每箱独立计算，互不牵连 |
+| 每客户每服务月前 10 个箱日免费，其余每个 200 分 | 同一服务月内所有箱日按（占用日期、取箱票号、箱号）排序，前 10 个免费 |
+| 明细能看出哪笔借用、哪个箱、减免如何算 | 每行返回 `occupied_dates` / `free_dates` / `paid_dates`、`box_days`/`free_days`/`billable_days`、`gross`/`discount`/`amount` 分 |
+
+每个服务月独立给 10 天免费；跨月连续的借用分别落在各自服务月内计算。
+
+### 计费更正
+
+站点晚录入还箱时，调度可对**已收回票内单箱**登记计费更正：
+
+- 必填 `correction_no`、`actual_returned_at`、`reason`；
+- `actual_returned_at` 不得早于交付、不得晚于系统记录的实收时间；
+- 新的更正把同票同箱的旧更正标记为已取代（`superseded_by_id`），
+  保留审计轨迹；**不修改原借还记录、不改变库存**；
+- 更正会重算受影响的**整个服务月**（免费箱日因此重新分配），
+  不会只调这一只箱；
+- 未关账月份按更正后的用量直接出账；
+- 已关账月份：原账单 `billing_bills` / `billing_bill_lines` **一字不改**，
+  差额写入 `billing_adjustments`，挂到该客户**最早尚未关账**的月份；
+  每条差额记录原服务月、原票、原箱、所对应的原账单 `original_bill_id`，
+  以及 `previous_amount_cents` / `new_amount_cents` / `delta_cents`；
+- 同一服务月多次更正：只保留“此前已入账金额以来的净差”（同一待入账行
+  被就地更新），允许总额为负；若最终回到原值则清除待入账差额。
+
+### 关账
+
+- 每个客户从首次借出月份起**按月依次**关账，不能跳月或倒序；
+- 只能关闭**已结束**的月份（`period_end <= now`）；当月不可关；
+- 关账在同一 `BEGIN IMMEDIATE` 事务内同时确认该月原始费用与挂在该月的
+  全部历史差额（差额行转为 `ISSUED` 并绑定本次账单）；
+- 重复关账直接返回原账单（`repeated: true`），不产生第二张；
+- 更正与关账竞跑：两者共用进程写锁，必然完整落在关账前（账单按更正后
+  用量出账）或关账后（差额整笔挂下一未关账月），不会遗漏或重复收取；
+- 更正编号重试幂等（回放首次结果）；未入账更正持久化在 SQLite，
+  重启后可继续关账处理。
+
+### 月结接口（调度端，`X-Dispatch-Token`）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/dispatch/billing/pending` | 各客户待结概览（下次关账月、待入账差额） |
+| GET | `/api/dispatch/billing/pending/{customer}?service_month=YYYY-MM` | 某月待结明细：逐箱箱日/免费/收费、免费策略、待入账差额、项目总额 |
+| POST | `/api/dispatch/billing/corrections` | 登记计费更正（body：`correction_no`/`ticket_id`/`box_code`/`actual_returned_at`/`reason`） |
+| GET | `/api/dispatch/billing/corrections[?customer_code=&ticket_id=]` | 更正列表（含是否已被取代） |
+| POST | `/api/dispatch/billing/close` | 关账（body：`customer_code`/`service_month`；亦支持路径式 `/close/{customer}`） |
+| GET | `/api/dispatch/billing/bills[?customer_code=&service_month=]` | 已出账单列表 |
+| GET | `/api/dispatch/billing/bills/{bill_id}` | 账单详情（原始行项 + 历史差额及其原账单） |
+
+```bash
+# 0. 待结概览：谁该关哪个月、有没有挂账差额
+curl "localhost:8000/api/dispatch/billing/pending" -H "X-Dispatch-Token: dispatch-secret"
+
+# 1. 看待结明细（默认最早未关账月）
+curl "localhost:8000/api/dispatch/billing/pending/C001" \
+  -H "X-Dispatch-Token: dispatch-secret"
+
+# 2. 晚录入的还箱更正：实际是 10-05 16:00 还的
+curl -X POST localhost:8000/api/dispatch/billing/corrections \
+  -H "X-Dispatch-Token: dispatch-secret" -H "Content-Type: application/json" \
+  -d '{"correction_no":"COR-001","ticket_id":"PT-xxxx","box_code":"B1",
+       "actual_returned_at":"2026-10-05T16:00:00+00:00","reason":"晚录入还箱"}'
+
+# 3. 关账（只能关已结束的月份，且按客户月份顺序）
+curl -X POST localhost:8000/api/dispatch/billing/close \
+  -H "X-Dispatch-Token: dispatch-secret" -H "Content-Type: application/json" \
+  -d '{"customer_code":"C001","service_month":"2026-10"}'
+
+# 4. 查已出账单
+curl "localhost:8000/api/dispatch/billing/bills?customer_code=C001" \
+  -H "X-Dispatch-Token: dispatch-secret"
+```
+
+### 新增表
+
+`billing_corrections`（更正，含取代链）、`billing_bills`（账单头）、
+`billing_bill_lines`（原始逐箱明细）、`billing_adjustments`（历史差额，
+`PENDING → ISSUED`）。均为 `CREATE TABLE IF NOT EXISTS`，旧库打开时自动补建，
+不影响原有表与接口行为。
+
 ## 目录结构
 
 ```
 app/
-  database.py    # SQLite 连接、schema（含借箱新表/索引）、旧库无损迁移、进程锁 + BEGIN IMMEDIATE 事务
+  database.py    # SQLite 连接、schema（含借箱与月结表）、旧库无损迁移、进程锁 + BEGIN IMMEDIATE 事务
   feasibility.py # 多预约×允许站点的“同时可兑现”精确求解与最大可移箱量
+  billing.py     # 占用费箱日/免费额度、计费更正、历史差额与顺序关账
   schemas.py     # Pydantic 请求/响应模型与宽容字段提取
   errors.py      # 带 HTTP 状态码的业务错误
   deps.py        # 站点/调度鉴权依赖
   services.py    # 全部业务事务与状态机（交接 + 借箱预约/票/借还）
-  routers.py     # 站点端 / 调度端路由（含常见命名别名）
+  routers.py     # 站点端 / 调度端路由（含常见命名别名与月结接口）
   main.py        # 应用工厂与入口
-tests/          # 40 个 pytest 用例（含借箱全局可行性、真实线程竞争与重启持久化）
+tests/          # 57 个 pytest 用例（含借箱可行性、竞争、重启与月结计费）
 scripts/        # 冒烟脚本与跨重启检查脚本
 ```
 
@@ -206,7 +301,7 @@ curl -X POST localhost:8000/api/dispatch/confirm-cross \
 ## 测试
 
 ```bash
-PYTHONPATH="$PWD/.pydeps:$PWD" python3 -m pytest -q          # 40 passed
+PYTHONPATH="$PWD/.pydeps:$PWD" python3 -m pytest -q          # 57 passed
 python3 -I scripts/smoke.py            # 需先启动 uvicorn（端口 8777）
 python3 -I scripts/restart_check.py    # 真实进程重启 + DB 不变量检查
 ```
@@ -214,7 +309,9 @@ python3 -I scripts/restart_check.py    # 真实进程重启 + DB 不变量检查
 覆盖范围：正常交接、重复开封拒绝、幂等重放、缺箱补扫、调度退回、
 箱单外隔离（含别站可用箱不被冲账、未知箱号无法释放）、跨单确认、
 线程级竞争（补扫 vs 调度退回、双补扫、双发运，均保证一箱一处可用）、
-站点数据隔离、重启后未结差异继续处理。
+站点数据隔离、重启后未结差异继续处理；月结计费覆盖箱日/零点/
+未还/分批口径、免费额度排序与重分配、更正校验与取代、已关账差额挂账与
+净差、顺序关账/重复关账、更正与关账线程竞跑、重启后未入账更正继续处理。
 
 ## 设计说明
 
@@ -225,4 +322,4 @@ python3 -I scripts/restart_check.py    # 真实进程重启 + DB 不变量检查
   状态机修改，从结构上杜绝“扫描冲账”。
 - **审计流水**：`correction_events` 记录发运、实收、缺箱、补扫、隔离、
   调度退回与跨单确认，调度更正必须带理由，事件按站可见。
-- 不含运输调度、账费或外部扫码设备集成，符合约定范围。
+- 不含运输调度、支付或外部扫码设备集成；占用费只出账，不接支付。

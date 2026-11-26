@@ -5,7 +5,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, Header, Request
 
-from . import services
+from . import billing, services
 from .deps import require_dispatch, require_station
 from .schemas import (
     ActionResult,
@@ -604,6 +604,112 @@ async def station_return(
         request.app.state.db, key, body, f"station:{station}", station,
         _idem(idempotency_key),
     )
+
+
+# ======================================================================
+# 调度端：周转箱占用费月结（只读借还记录，不接支付）
+# ======================================================================
+
+@dispatch_router.post("/billing/corrections", status_code=201)
+async def dispatch_billing_correction(
+    request: Request,
+    _: str = Depends(require_dispatch),
+):
+    body = await _json_body(request)
+    return billing.record_correction(request.app.state.db, body, "dispatch")
+
+
+@dispatch_router.get("/billing/corrections")
+async def dispatch_list_billing_corrections(
+    request: Request,
+    customer_code: Optional[str] = None,
+    ticket_id: Optional[str] = None,
+    _: str = Depends(require_dispatch),
+):
+    return billing.list_corrections(
+        request.app.state.db, customer_code, ticket_id
+    )
+
+
+@dispatch_router.get("/billing/pending")
+async def dispatch_billing_pending_overview(
+    request: Request,
+    _: str = Depends(require_dispatch),
+):
+    return billing.pending_overview(request.app.state.db)
+
+
+@dispatch_router.get("/billing/pending/{customer_code}")
+async def dispatch_billing_pending(
+    customer_code: str,
+    request: Request,
+    service_month: Optional[str] = None,
+    month: Optional[str] = None,
+    _: str = Depends(require_dispatch),
+):
+    return billing.pending_detail(
+        request.app.state.db, customer_code, service_month or month
+    )
+
+
+@dispatch_router.post("/billing/close")
+@dispatch_router.post("/billing/close-month")
+async def dispatch_billing_close(
+    request: Request,
+    _: str = Depends(require_dispatch),
+):
+    body = await _json_body(request)
+    customer = _body_key(body, "customer_code", "customer", "customer_id")
+    month = _body_key(body, "service_month", "month", "billing_month",
+                      "period")
+    if not customer:
+        from .errors import bad_request
+        raise bad_request("关账必须提供客户编号 customer_code")
+    if not month:
+        from .errors import bad_request
+        raise bad_request("关账必须提供服务月 service_month（YYYY-MM）")
+    return billing.close_month(
+        request.app.state.db, customer, month, "dispatch"
+    )
+
+
+@dispatch_router.post("/billing/close/{customer_code}")
+async def dispatch_billing_close_for_customer(
+    customer_code: str,
+    request: Request,
+    _: str = Depends(require_dispatch),
+):
+    body = await _json_body(request)
+    month = _body_key(body, "service_month", "month", "billing_month",
+                      "period")
+    if not month:
+        from .errors import bad_request
+        raise bad_request("关账必须提供服务月 service_month（YYYY-MM）")
+    return billing.close_month(
+        request.app.state.db, customer_code, month, "dispatch"
+    )
+
+
+@dispatch_router.get("/billing/bills")
+async def dispatch_list_bills(
+    request: Request,
+    customer_code: Optional[str] = None,
+    service_month: Optional[str] = None,
+    month: Optional[str] = None,
+    _: str = Depends(require_dispatch),
+):
+    return billing.list_bills(
+        request.app.state.db, customer_code, service_month or month
+    )
+
+
+@dispatch_router.get("/billing/bills/{bill_id}")
+async def dispatch_get_bill(
+    bill_id: str,
+    request: Request,
+    _: str = Depends(require_dispatch),
+):
+    return billing.get_bill(request.app.state.db, bill_id)
 
 
 # 额外命名兼容：静态路径签发、集合式还箱、扫描/确认式交付
