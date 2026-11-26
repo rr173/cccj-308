@@ -1,11 +1,13 @@
 """请求/响应模型。"""
 from __future__ import annotations
 
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
-BoxState = Literal["AVAILABLE", "IN_TRANSIT", "MISSING", "RETURNING"]
+BoxState = Literal[
+    "AVAILABLE", "IN_TRANSIT", "MISSING", "RETURNING", "LOCKED", "LENT"
+]
 ManifestStatus = Literal["IN_TRANSIT", "OPENED", "CLOSED"]
 LineStatus = Literal[
     "IN_TRANSIT", "RECEIVED", "MISSING", "RESOLVED_MISSING", "CROSS_RESOLVED"
@@ -17,6 +19,81 @@ def _nonempty(v: str) -> str:
     if v is None or not v.strip():
         raise ValueError("must not be empty")
     return v.strip()
+
+
+# ---------------- 宽容入参提取（兼容多种命名） ----------------
+
+def pick(d: dict[str, Any], *names: str, default: Any = None) -> Any:
+    """从原始 JSON dict 里按候选字段名取第一个非 None 值。"""
+    for name in names:
+        if name in d and d[name] is not None:
+            return d[name]
+    return default
+
+
+def normalize_str_list(value: Any) -> list[str]:
+    """把 list / 逗号分隔字符串规整成去空白字符串列表（不去重）。"""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [part.strip() for part in value.split(",") if part.strip()]
+    if isinstance(value, (list, tuple)):
+        out: list[str] = []
+        for item in value:
+            if isinstance(item, str):
+                if item.strip():
+                    out.append(item.strip())
+            elif isinstance(item, dict):
+                code = pick(item, "station_code", "box_code", "code",
+                            "no", "id")
+                if code is not None and str(code).strip():
+                    out.append(str(code).strip())
+            else:
+                out.append(str(item))
+        return out
+    return [str(value)]
+
+
+def extract_box_codes(payload: dict[str, Any]) -> list[str]:
+    """从各种可能的扫描/箱号字段中提取箱号列表。"""
+    value = pick(
+        payload,
+        "scans",
+        "box_codes",
+        "boxes",
+        "codes",
+        "box_list",
+        "items",
+        "selected_boxes",
+        "selected_box_codes",
+        "box_numbers",
+        "ticket_boxes",
+        "lock_boxes",
+        "returns",
+        "returned_boxes",
+        "return_boxes",
+        default=[],
+    )
+    return normalize_str_list(value)
+
+
+def extract_station_codes(payload: dict[str, Any]) -> list[str]:
+    value = pick(
+        payload,
+        "allowed_stations",
+        "allowed_station_codes",
+        "allow_stations",
+        "available_stations",
+        "station_list",
+        "station_codes",
+        "stations",
+        "pickup_stations",
+        "pickup_station_codes",
+        "eligible_stations",
+        "allowed_pickup_stations",
+        default=[],
+    )
+    return normalize_str_list(value)
 
 
 # ---------------- 管理端 ----------------
@@ -151,8 +228,40 @@ class QuarantineOut(BaseModel):
 
 class AvailabilityOut(BaseModel):
     station_code: str
-    available_count: int
+    available_count: int = Field(
+        description="在库且未被签票锁定的可用箱数（AVAILABLE）"
+    )
     boxes: list[str]
+    available_boxes: list[str] = Field(default_factory=list)
+    # —— 借箱预约扩展（均有默认值，保持旧客户端兼容） ——
+    locked_count: int = 0
+    locked_boxes: list[str] = Field(default_factory=list)
+    reserved_count: int = 0
+    reserved_boxes: list[str] = Field(default_factory=list)
+    free_boxes: list[str] = Field(default_factory=list)
+    stock_count: int = 0
+    total_in_stock: int = 0
+    in_stock_count: int = Field(
+        default=0, description="实际仍在本站的箱：可用 + 签票锁定"
+    )
+    max_shippable_count: int = Field(
+        default=0,
+        description="保证所有有效预约仍可兑现时，一次普通发运最多可移出的箱数",
+    )
+    shippable_boxes: list[str] = Field(default_factory=list)
+    # 同值别名，兼容不同命名
+    free_count: int = 0
+    shippable_count: int = 0
+    max_shippable: int = 0
+    max_manifest_boxes: int = 0
+    ordinary_shippable_count: int = 0
+    max_ordinary_shipping: int = 0
+    ship_available_count: int = 0
+    max_shippable_boxes: int = 0
+    shippable_box_count: int = 0
+    shippable_quantity: int = 0
+    available_to_ship: int = 0
+    manifest_capacity: int = 0
 
 
 class EventOut(BaseModel):
@@ -165,6 +274,8 @@ class EventOut(BaseModel):
     reason: Optional[str]
     detail: str
     created_at: str
+    reservation_id: Optional[str] = None
+    ticket_id: Optional[str] = None
 
 
 class ActionResult(BaseModel):

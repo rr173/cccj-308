@@ -33,18 +33,99 @@ AVAILABLE ──制单发运──▶ IN_TRANSIT ──开封实收──▶ AVA
 箱单状态：`IN_TRANSIT → OPENED → CLOSED`（所有行项结清时自动关单）。
 行项状态：`IN_TRANSIT / RECEIVED / MISSING / RESOLVED_MISSING / CROSS_RESOLVED`。
 
+## 客户借箱预约（新增）
+
+调度录入借箱预约后，系统做**全局同时可兑现校验**：每个未签票有效预约必须能在其
+允许站点中的**同一个站一次取齐**，同一只箱不能分给两个预约。该校验是一个带记忆化
+的精确求解（`app/feasibility.py`），不是逐站贪心，因此“灵活预约”不会挤掉“指定
+单站”的预约。
+
+| 需求 | 实现方式 |
+| --- | --- |
+| 调度录入预约号/客户/箱数/可去站点/最晚取箱时间 | `POST /api/dispatch/reservations`；预约号业务唯一，同号同体重复提交幂等返回原预约 |
+| 与所有未过期、未取消、未交付预约同时可兑现才确认 | 插入后在同一 `BEGIN IMMEDIATE` 事务内跑全局可行性求解，不可行整笔回滚（409，不留 REJECTED 半笔） |
+| 只算已确认在站的箱 | 供给只统计 `boxes.state='AVAILABLE'`；在途/待查/LOCKED/借出均不计；隔离实物从不入账 |
+| 未签票不承诺站点/箱号 | 预约详情只有 `allowed_stations`，`ticket=null`，不保存任何临时分配 |
+| 站点为有效未签票预约签票、锁站锁箱 | `POST /api/station/reservations/{号}/ticket`（可显式 `box_codes`，不传则系统选箱）；箱 `AVAILABLE → LOCKED`（保留锁定站），写 `pickup_tickets` + `ticket_boxes` |
+| 签票后其他预约仍可兑现才签发，失败不取消预约 | 锁箱后在同事务重算其余未签票预约可行性，不可行整体回滚；预约仍 `CONFIRMED` 且无票，可改站/改箱重试 |
+| 整组扫描才能交付，扫错/少扫/错站不得出库 | `POST /api/station/tickets/{票}/deliver`：站必须是签票站（否则 403），扫描集合必须与票内整组**完全相等**（否则 400）；箱 `LOCKED → LENT`、`station_code` 置空 |
+| 调度取消未交付预约 | `POST /api/dispatch/reservations/{号}/cancel` 或 `/cancel-reservation`；已签票则票取消、`LOCKED → AVAILABLE` 释放；已交付 409 |
+| 最晚取箱时间到点未交付即失效 | 所有相关操作前在事务内做惰性清扫，也可 `POST /api/dispatch/expire-overdue`；失效票的 LOCKED 箱释放回签票站；**已交付（LENT）箱不受期限影响** |
+| 任一站按原票分批收回，实收才入该站库存 | `POST /api/station/tickets/{票}/return`：可在任意站，按票内 `DELIVERED` 行项分批；箱 `LENT → AVAILABLE` 到收回站，行项记 RETURNED |
+| 重复提交不多扣多入；旧票不能退回已重新借出的箱 | 以**本票行项状态**为准：已 RETURNED 再扫一律 409，先于箱状态迁移；另有部分唯一索引 `uq_ticket_box_active(box_code) WHERE status IN ('LOCKED','DELIVERED')` 与条件 UPDATE 兜底。箱归还后再被新票借出（再次 LENT）时，旧票重扫仍被行项状态挡住，不会把箱抢回 |
+| 普通发运不动签票箱 + 移出后预约仍可兑现才允许 | 签票箱已非 AVAILABLE，原状态校验直接 409；箱单扣减后在同事务重算全局可行性，不通过整笔回滚 |
+| 不因“临时可用的一组箱被选中”误拒发运 | 未签票预约不保存分配；发运校验只对“移出 N 箱后的各站容量”重新做存在性求解，选了哪些具体 AVAILABLE 箱不影响结果 |
+| 可用量区分在库可用与一次普通发运上限 | `GET /api/station/availability` 在旧字段外返回 `locked_count`/`in_stock_count` 与 `max_shippable_count`（=保证全部预约可行时本站最多可移出的箱数，二分精确求解） |
+| 不暴露别站客户预约 | 站点端预约列表/详情按 `allowed_stations` 与签票站过滤，无关预约 403；可用量只给数字 |
+| 竞跑不越过检查、失败无半笔、重启有效 | 全量写仍走进程锁 + `BEGIN IMMEDIATE`；可行性检查在写锁内；条件 UPDATE rowcount + 部分唯一索引；预约/票/行项全部持久化，旧库自动无损迁移 boxes 的 CHECK 并给 events 补列 |
+
+新增箱状态：
+
+```
+AVAILABLE ──签票──▶ LOCKED(保留签票站) ──整组交付──▶ LENT(客户处, station=NULL)
+   ▲                   │ 取消/过期                     │ 任一站分批收回
+   └───────────────────┘                               └──▶ AVAILABLE(收回站)
+```
+
+预约状态保持 `CONFIRMED`（含未签票/已签票未交付，票另见 `ticket`）→
+`DELIVERED / CANCELLED / EXPIRED`；票状态
+`ISSUED → DELIVERED → RETURNED`，另有 `CANCELLED / EXPIRED`。
+
+### 借箱主要接口
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/api/dispatch/reservations` | 录入预约（reservation_no/customer_code/box_count/allowed_stations/latest_pickup_at），不可行返回 409 |
+| GET | `/api/dispatch/reservations[?status=&customer_code=]` | 全量预约（含票与箱明细） |
+| GET/POST | `/api/dispatch/reservations/{号}`、`.../cancel` | 详情 / 取消 |
+| POST | `/api/dispatch/cancel-reservation`、`/expire-overdue` | body 带号取消 / 显式过期清扫 |
+| GET | `/api/station/reservations`、`/api/station/reservations/{号}` | 本站可服务的预约（别站 403） |
+| POST | `/api/station/reservations/{号}/ticket` | 本站签票锁箱（body 可带 `box_codes`，可空=自动选箱） |
+| POST/GET | `/api/station/tickets/{票}/deliver`、`.../return` | 整组交付 / 分批收回（return 可在任意站） |
+| GET | `/api/station/tickets`、`/api/station/tickets/{票}` | 本站票列表 / 票详情（含每箱还箱状态） |
+| GET | `/api/station/availability` | 旧字段 + `locked_count`、`in_stock_count`、`max_shippable_count` 等 |
+
+> 为兼容不同命名习惯，同时挂载了 `borrow-reservations`、`bookings`、
+> `borrow-requests`、`loans`、`pickup-tickets`、`pickup-orders` 等路径别名，
+> 请求字段也兼容 `station_codes`、`deadline`、`box_codes/boxes/scans` 等常见写法。
+
+```bash
+# 录入预约：客户 C001 要 2 箱，可去 S1/S2，最晚明天中午
+curl -X POST localhost:8000/api/dispatch/reservations \
+  -H "X-Dispatch-Token: dispatch-secret" -H "Content-Type: application/json" \
+  -d '{"reservation_no":"R2026112601","customer_code":"C001","box_count":2,
+       "allowed_stations":["S1","S2"],
+       "latest_pickup_at":"2026-11-27T12:00:00+00:00"}'
+
+# 客户到 S1：签票并指定锁定 B1/B2（也可 {} 由系统选箱）
+curl -X POST localhost:8000/api/station/reservations/R2026112601/ticket \
+  -H "X-Station-Code: S1" -H "Content-Type: application/json" \
+  -d '{"box_codes":["B1","B2"]}'
+
+# 整组扫描交付（少扫/错箱/错站均 4xx 且不出库）
+curl -X POST localhost:8000/api/station/tickets/PT-xxxx/deliver \
+  -H "X-Station-Code: S1" -H "Content-Type: application/json" \
+  -d '{"scans":[{"box_code":"B1"},{"box_code":"B2"}]}'
+
+# 客户在 S2 先还 B1（任一站可收，入 S2 库存），日后可再还 B2
+curl -X POST localhost:8000/api/station/tickets/PT-xxxx/return \
+  -H "X-Station-Code: S2" -H "Content-Type: application/json" \
+  -d '{"box_codes":["B1"]}'
+```
+
 ## 目录结构
 
 ```
 app/
-  database.py   # SQLite 连接、schema、进程锁 + BEGIN IMMEDIATE 事务
-  schemas.py    # Pydantic 请求/响应模型
-  errors.py     # 带 HTTP 状态码的业务错误
-  deps.py       # 站点/调度鉴权依赖
-  services.py   # 全部业务事务与状态机
-  routers.py    # 站点端 / 调度端路由
-  main.py       # 应用工厂与入口
-tests/          # 17 个 pytest 用例（含真实线程竞争与重启持久化）
+  database.py    # SQLite 连接、schema（含借箱新表/索引）、旧库无损迁移、进程锁 + BEGIN IMMEDIATE 事务
+  feasibility.py # 多预约×允许站点的“同时可兑现”精确求解与最大可移箱量
+  schemas.py     # Pydantic 请求/响应模型与宽容字段提取
+  errors.py      # 带 HTTP 状态码的业务错误
+  deps.py        # 站点/调度鉴权依赖
+  services.py    # 全部业务事务与状态机（交接 + 借箱预约/票/借还）
+  routers.py     # 站点端 / 调度端路由（含常见命名别名）
+  main.py        # 应用工厂与入口
+tests/          # 40 个 pytest 用例（含借箱全局可行性、真实线程竞争与重启持久化）
 scripts/        # 冒烟脚本与跨重启检查脚本
 ```
 
@@ -125,7 +206,7 @@ curl -X POST localhost:8000/api/dispatch/confirm-cross \
 ## 测试
 
 ```bash
-PYTHONPATH="$PWD/.pydeps:$PWD" python3 -m pytest -q          # 17 passed
+PYTHONPATH="$PWD/.pydeps:$PWD" python3 -m pytest -q          # 40 passed
 python3 -I scripts/smoke.py            # 需先启动 uvicorn（端口 8777）
 python3 -I scripts/restart_check.py    # 真实进程重启 + DB 不变量检查
 ```

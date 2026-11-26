@@ -21,10 +21,14 @@ CREATE TABLE IF NOT EXISTS stations (
 
 CREATE TABLE IF NOT EXISTS boxes (
     code         TEXT PRIMARY KEY,
-    -- AVAILABLE 可用 / IN_TRANSIT 在途 / MISSING 缺箱待查 / RETURNING 调度确认退回中
+    -- AVAILABLE 在站可用 / IN_TRANSIT 在途 / MISSING 缺箱待查 /
+    -- RETURNING 调度确认退回中（保留）/
+    -- LOCKED 已签取箱票锁定在签票站、待交付 /
+    -- LENT 已交付借箱客户、尚未归还
     state        TEXT NOT NULL CHECK (state IN
-                 ('AVAILABLE', 'IN_TRANSIT', 'MISSING', 'RETURNING')),
-    -- 仅 AVAILABLE 时指向持有站；在途/待查时为 NULL
+                 ('AVAILABLE', 'IN_TRANSIT', 'MISSING', 'RETURNING',
+                  'LOCKED', 'LENT')),
+    -- AVAILABLE / LOCKED 时指向持有/锁定站；在途/待查/借出时为 NULL
     station_code TEXT REFERENCES stations(code),
     created_at   TEXT NOT NULL
 );
@@ -101,10 +105,15 @@ CREATE TABLE IF NOT EXISTS correction_events (
     actor        TEXT NOT NULL,
     reason       TEXT,
     detail       TEXT NOT NULL,
-    created_at   TEXT NOT NULL
+    created_at   TEXT NOT NULL,
+    reservation_id TEXT,
+    ticket_id      TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_events_station ON correction_events(station_code);
 CREATE INDEX IF NOT EXISTS idx_events_manifest ON correction_events(manifest_id);
+CREATE INDEX IF NOT EXISTS idx_events_reservation
+    ON correction_events(reservation_id);
+CREATE INDEX IF NOT EXISTS idx_events_ticket ON correction_events(ticket_id);
 
 -- 幂等请求回放（与业务写在同一事务内落库）
 CREATE TABLE IF NOT EXISTS idempotent_requests (
@@ -112,6 +121,107 @@ CREATE TABLE IF NOT EXISTS idempotent_requests (
     response_json TEXT NOT NULL,
     created_at     TEXT NOT NULL
 );
+
+-- 客户借箱预约。预约号由调度录入，业务唯一。
+-- CONFIRMED 已确认（含未签票与已签票未交付）/ DELIVERED 已交付 /
+-- CANCELLED 调度取消 / EXPIRED 过最晚取箱时间未交付失效
+CREATE TABLE IF NOT EXISTS customer_reservations (
+    id               TEXT PRIMARY KEY,
+    reservation_no   TEXT NOT NULL UNIQUE,
+    customer_code    TEXT NOT NULL,
+    box_count        INTEGER NOT NULL CHECK (box_count > 0),
+    latest_pickup_at TEXT NOT NULL,
+    status           TEXT NOT NULL CHECK (status IN
+                     ('CONFIRMED', 'DELIVERED', 'CANCELLED', 'EXPIRED')),
+    cancel_reason    TEXT,
+    created_at       TEXT NOT NULL,
+    confirmed_at     TEXT,
+    delivered_at     TEXT,
+    cancelled_at     TEXT,
+    expired_at       TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_reservations_status
+    ON customer_reservations(status, latest_pickup_at);
+CREATE INDEX IF NOT EXISTS idx_reservations_customer
+    ON customer_reservations(customer_code);
+
+-- 预约允许取箱的站点（每预约至少一个）
+CREATE TABLE IF NOT EXISTS reservation_stations (
+    reservation_id TEXT NOT NULL
+                   REFERENCES customer_reservations(id) ON DELETE CASCADE,
+    station_code   TEXT NOT NULL REFERENCES stations(code),
+    PRIMARY KEY (reservation_id, station_code)
+);
+
+-- 取箱票：一个预约至多一张（reservation_id 唯一）
+-- ISSUED 已签发待交付 / DELIVERED 已交付（仍可分批收回）/
+-- CANCELLED 随预约取消 / EXPIRED 随预约过期失效
+CREATE TABLE IF NOT EXISTS pickup_tickets (
+    id              TEXT PRIMARY KEY,
+    reservation_id  TEXT NOT NULL UNIQUE
+                    REFERENCES customer_reservations(id),
+    station_code    TEXT NOT NULL REFERENCES stations(code),
+    status          TEXT NOT NULL CHECK (status IN
+                    ('ISSUED', 'DELIVERED', 'RETURNED',
+                     'CANCELLED', 'EXPIRED')),
+    idempotency_key TEXT,
+    note            TEXT,
+    created_at      TEXT NOT NULL,
+    delivered_at    TEXT,
+    closed_at       TEXT,
+    cancelled_at    TEXT,
+    expired_at      TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_tickets_station
+    ON pickup_tickets(station_code, status);
+
+-- 票内整组箱及其借还轨迹。
+-- LOCKED 签票锁定 / DELIVERED 已交付尚在外 / RETURNED 已收回 /
+-- RELEASED 因取消或过期解除锁定（未交付）
+CREATE TABLE IF NOT EXISTS ticket_boxes (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket_id           TEXT NOT NULL REFERENCES pickup_tickets(id),
+    reservation_id      TEXT NOT NULL REFERENCES customer_reservations(id),
+    box_code            TEXT NOT NULL,
+    station_code        TEXT NOT NULL REFERENCES stations(code),
+    status              TEXT NOT NULL CHECK (status IN
+                        ('LOCKED', 'DELIVERED', 'RETURNED', 'RELEASED')),
+    created_at          TEXT NOT NULL,
+    delivered_at        TEXT,
+    returned_at         TEXT,
+    return_station_code TEXT REFERENCES stations(code),
+    return_note         TEXT,
+    UNIQUE (ticket_id, box_code)
+);
+CREATE INDEX IF NOT EXISTS idx_ticket_boxes_box
+    ON ticket_boxes(box_code);
+CREATE INDEX IF NOT EXISTS idx_ticket_boxes_status
+    ON ticket_boxes(status);
+
+-- 硬约束：同一个箱同一时刻至多参与一张有效票（锁定或已交付未还）。
+-- 箱状态条件 UPDATE 之外的 DB 层兜底，重启后依然成立。
+CREATE UNIQUE INDEX IF NOT EXISTS uq_ticket_box_active
+    ON ticket_boxes(box_code)
+    WHERE status IN ('LOCKED', 'DELIVERED');
+"""
+
+# 旧库 boxes 的 CHECK 不含新借箱状态；SQLite 不能直接改 CHECK，
+# 按官方推荐流程重建表并原样保留数据。
+_BOXES_MIGRATION = """
+BEGIN IMMEDIATE;
+CREATE TABLE _boxes_new (
+    code         TEXT PRIMARY KEY,
+    state        TEXT NOT NULL CHECK (state IN
+                 ('AVAILABLE', 'IN_TRANSIT', 'MISSING', 'RETURNING',
+                  'LOCKED', 'LENT')),
+    station_code TEXT REFERENCES stations(code),
+    created_at   TEXT NOT NULL
+);
+INSERT INTO _boxes_new (code, state, station_code, created_at)
+    SELECT code, state, station_code, created_at FROM boxes;
+DROP TABLE boxes;
+ALTER TABLE _boxes_new RENAME TO boxes;
+COMMIT;
 """
 
 
@@ -134,6 +244,37 @@ class Database:
 
     def _init_schema(self) -> None:
         with self._lock:
+            row = self._conn.execute(
+                "SELECT sql FROM sqlite_master"
+                " WHERE type='table' AND name='boxes'"
+            ).fetchone()
+            # 旧版本 boxes 表的 CHECK 缺少借箱新状态，先无损重建
+            if row is not None and row[0] and "LOCKED" not in row[0]:
+                self._conn.executescript(_BOXES_MIGRATION)
+
+            # 旧库 correction_events 没有借箱关联列；必须在执行 SCHEMA
+            # （其中有引用这两列的索引）之前先补列，否则建索引会失败。
+            ce = self._conn.execute(
+                "SELECT 1 FROM sqlite_master"
+                " WHERE type='table' AND name='correction_events'"
+            ).fetchone()
+            if ce is not None:
+                cols = {
+                    r[1]
+                    for r in self._conn.execute(
+                        "PRAGMA table_info(correction_events)"
+                    ).fetchall()
+                }
+                if "reservation_id" not in cols:
+                    self._conn.execute(
+                        "ALTER TABLE correction_events"
+                        " ADD COLUMN reservation_id TEXT"
+                    )
+                if "ticket_id" not in cols:
+                    self._conn.execute(
+                        "ALTER TABLE correction_events ADD COLUMN ticket_id TEXT"
+                    )
+
             self._conn.executescript(SCHEMA)
 
     @contextmanager
