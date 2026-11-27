@@ -135,6 +135,11 @@ def _expire_due(conn: sqlite3.Connection,
             " expired_at = ? WHERE id = ? AND status = 'CONFIRMED'",
             (ts, rid),
         )
+        conn.execute(
+            "UPDATE reservation_rebook_flags SET cleared_at = ?,"
+            " cleared_reason = '预约已过期' WHERE reservation_id = ?"
+            " AND cleared_at IS NULL", (ts, rid),
+        )
         for st in conn.execute(
             "SELECT station_code FROM reservation_stations"
             " WHERE reservation_id = ?", (rid,)
@@ -175,6 +180,16 @@ def _available_supply(conn: sqlite3.Connection,
     return supply
 
 
+def _rebook_flagged_ids(conn: sqlite3.Connection) -> set[str]:
+    """仍处于“待改约”的预约：不占用可用量，也不参与可行性求解。"""
+    return {
+        r["reservation_id"] for r in conn.execute(
+            "SELECT reservation_id FROM reservation_rebook_flags"
+            " WHERE cleared_at IS NULL"
+        ).fetchall()
+    }
+
+
 def _unsigned_demands(
     conn: sqlite3.Connection,
     station_idx: dict[str, int],
@@ -184,7 +199,9 @@ def _unsigned_demands(
 
     已签票（票 ISSUED/DELIVERED）的预约已通过 LOCKED/LENT 箱具体占用，
     其箱已不在 AVAILABLE supply 中，故不再作为存在性需求参与求解。
+    被标记为“待改约”的预约不占用可用量，也不参与求解。
     """
+    flagged = _rebook_flagged_ids(conn)
     rows = conn.execute(
         "SELECT r.* FROM customer_reservations r"
         " WHERE r.status = 'CONFIRMED'"
@@ -195,6 +212,8 @@ def _unsigned_demands(
     ).fetchall()
     demands: list[feasibility.Demand] = []
     for r in rows:
+        if r["id"] in flagged:
+            continue
         if _is_due(r["latest_pickup_at"], now):
             continue
         stations = [
@@ -263,14 +282,15 @@ def _log(
     reason: Optional[str] = None,
     reservation_id: Optional[str] = None,
     ticket_id: Optional[str] = None,
+    work_order_id: Optional[str] = None,
 ) -> None:
     conn.execute(
         """INSERT INTO correction_events
            (event_type, box_code, manifest_id, station_code, actor, reason,
-            detail, created_at, reservation_id, ticket_id)
-           VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            detail, created_at, reservation_id, ticket_id, work_order_id)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
         (event_type, box_code, manifest_id, station_code, actor, reason,
-         detail, _now(), reservation_id, ticket_id),
+         detail, _now(), reservation_id, ticket_id, work_order_id),
     )
 
 
@@ -500,9 +520,50 @@ def record_opening(db, manifest_id: str, data: OpeningIn, actor: str,
         )
         opening_id = cur.lastrowid
 
-        # 1) 箱单内的扫描：实收，在接收站恢复可用
+        # 1) 箱单内的扫描：实收，在接收站恢复可用（维修停用的箱仍按实收
+        #    登记实物去向，但保持停用，不能因到站就重新可用）
         for scan in data.scans:
             if scan.box_code in lines:
+                line_row = conn.execute(
+                    "SELECT * FROM manifest_lines WHERE manifest_id = ?"
+                    " AND box_code = ?", (manifest_id, scan.box_code),
+                ).fetchone()
+                if line_row["status"] in ("RECEIVED", "RESOLVED_MISSING",
+                                          "CROSS_RESOLVED"):
+                    raise conflict(
+                        f"箱 {scan.box_code} 已在箱单 {manifest_id} 上结清，"
+                        "不能重复实收"
+                    )
+                box_now = conn.execute(
+                    "SELECT * FROM boxes WHERE code = ?", (scan.box_code,)
+                ).fetchone()
+                disabled = (
+                    box_now is not None and box_now["state"] == "DISABLED"
+                )
+                if disabled:
+                    # 实物到站：停留 DISABLED，仅记录实收与到站站，不恢复可用
+                    conn.execute(
+                        "UPDATE boxes SET station_code = ? WHERE code = ?"
+                        " AND state = 'DISABLED'",
+                        (station_code, scan.box_code),
+                    )
+                    conn.execute(
+                        "UPDATE manifest_lines SET status = 'RECEIVED'"
+                        " WHERE manifest_id = ? AND box_code = ?",
+                        (manifest_id, scan.box_code),
+                    )
+                    conn.execute(
+                        "INSERT INTO opening_scans"
+                        " (opening_id, box_code, seal_no) VALUES (?,?,?)",
+                        (opening_id, scan.box_code, scan.seal_no),
+                    )
+                    received.append(scan.box_code)
+                    _log(conn, "BOX_RECEIVED_WHILE_DISABLED", actor,
+                         "开封实收维修停用箱，登记实物到站；箱仍保持停用，"
+                         "验收合格前不进入可用库存",
+                         station_code=station_code, box_code=scan.box_code,
+                         manifest_id=manifest_id)
+                    continue
                 _transition_box(conn, scan.box_code, "IN_TRANSIT",
                                 "AVAILABLE", station_code)
                 conn.execute(
@@ -546,9 +607,25 @@ def record_opening(db, manifest_id: str, data: OpeningIn, actor: str,
                  station_code=station_code, box_code=scan.box_code,
                  manifest_id=manifest_id)
 
-        # 3) 箱单上未扫到的：缺箱待查，箱状态 IN_TRANSIT -> MISSING
+        # 3) 箱单上未扫到的：缺箱待查；维修停用箱保持停用（不把停用当丢箱）
         for code, line in lines.items():
             if code not in set(scan_codes):
+                box_now = conn.execute(
+                    "SELECT * FROM boxes WHERE code = ?", (code,)
+                ).fetchone()
+                if box_now is not None and box_now["state"] == "DISABLED":
+                    conn.execute(
+                        "UPDATE manifest_lines SET status = 'MISSING'"
+                        " WHERE manifest_id = ? AND box_code = ?",
+                        (manifest_id, code),
+                    )
+                    missing.append(code)
+                    _log(conn, "BOX_MISSING_WHILE_DISABLED", actor,
+                         "首次开封未扫到维修停用箱，登记差异待查；箱仍保持"
+                         "停用，不当作丢箱改变停用状态",
+                         station_code=station_code, box_code=code,
+                         manifest_id=manifest_id)
+                    continue
                 _transition_box(conn, code, "IN_TRANSIT", "MISSING", None)
                 conn.execute(
                     "UPDATE manifest_lines SET status = 'MISSING'"
@@ -629,8 +706,18 @@ def supplement_scan(db, manifest_id: str, data: SupplementIn, actor: str,
                     f"箱 {scan.box_code} 的差异已调度结清，不能再补扫入库"
                 )
             # 条件迁移保证并发下不会与调度更正双重落库
-            _transition_box(conn, scan.box_code, "MISSING",
-                            "AVAILABLE", station_code)
+            box_now = conn.execute(
+                "SELECT * FROM boxes WHERE code = ?", (scan.box_code,)
+            ).fetchone()
+            disabled = box_now is not None and box_now["state"] == "DISABLED"
+            if not disabled:
+                _transition_box(conn, scan.box_code, "MISSING",
+                                "AVAILABLE", station_code)
+            else:
+                conn.execute(
+                    "UPDATE boxes SET station_code = ? WHERE code = ?"
+                    " AND state = 'DISABLED'", (station_code, scan.box_code),
+                )
             conn.execute(
                 "UPDATE manifest_lines SET status = 'RECEIVED', resolved_at = ?"
                 " WHERE manifest_id = ? AND box_code = ?",
@@ -642,11 +729,19 @@ def supplement_scan(db, manifest_id: str, data: SupplementIn, actor: str,
                 (opening["id"], scan.box_code, scan.seal_no),
             )
             received.append(scan.box_code)
-            _log(conn, "BOX_SUPPLEMENT_RECEIVED", actor,
-                 f"缺箱补扫实收，恢复 {station_code} 可用库存"
-                 + (f"（{data.note}）" if data.note else ""),
-                 station_code=station_code, box_code=scan.box_code,
-                 manifest_id=manifest_id)
+            if disabled:
+                _log(conn, "BOX_SUPPLEMENT_WHILE_DISABLED", actor,
+                     "缺箱补扫实收维修停用箱，登记实物到站；箱仍保持停用，"
+                     "验收合格前不进入可用库存"
+                     + (f"（{data.note}）" if data.note else ""),
+                     station_code=station_code, box_code=scan.box_code,
+                     manifest_id=manifest_id)
+            else:
+                _log(conn, "BOX_SUPPLEMENT_RECEIVED", actor,
+                     f"缺箱补扫实收，恢复 {station_code} 可用库存"
+                     + (f"（{data.note}）" if data.note else ""),
+                     station_code=station_code, box_code=scan.box_code,
+                     manifest_id=manifest_id)
 
         _maybe_close(conn, manifest_id)
         m = _get_manifest(conn, manifest_id)
@@ -677,17 +772,30 @@ def confirm_return(db, data: ReturnConfirmIn, actor: str) -> dict:
                 f"箱 {data.box_code} 当前行项状态为 {line['status']}，"
                 "只有缺箱待查可以确认退回"
             )
-        # 账面：缺箱 -> 退回发送站并恢复发送站可用
-        _transition_box(conn, data.box_code, "MISSING",
-                        "AVAILABLE", m["from_station"])
+        # 账面：缺箱 -> 退回发送站并恢复发送站可用；维修停用箱保持停用
+        box_now = conn.execute(
+            "SELECT * FROM boxes WHERE code = ?", (data.box_code,)
+        ).fetchone()
+        disabled = box_now is not None and box_now["state"] == "DISABLED"
+        if not disabled:
+            _transition_box(conn, data.box_code, "MISSING",
+                            "AVAILABLE", m["from_station"])
+        else:
+            conn.execute(
+                "UPDATE boxes SET station_code = ? WHERE code = ?"
+                " AND state = 'DISABLED'",
+                (m["from_station"], data.box_code),
+            )
         conn.execute(
             "UPDATE manifest_lines SET status = 'RESOLVED_MISSING',"
             " resolved_at = ? WHERE manifest_id = ? AND box_code = ?",
             (_now(), data.manifest_id, data.box_code),
         )
         _log(conn, "BOX_RETURN_CONFIRMED", actor,
-             f"调度确认实物退回发送站 {m['from_station']} 并恢复其可用。"
-             f"理由：{data.reason}",
+             f"调度确认实物退回发送站 {m['from_station']} 并登记去向"
+             + ("；箱仍因维修工单停用，不恢复可用" if disabled
+                else "并恢复其可用")
+             + f"。理由：{data.reason}",
              station_code=m["from_station"], box_code=data.box_code,
              manifest_id=data.manifest_id, reason=data.reason)
         _maybe_close(conn, data.manifest_id)
@@ -731,9 +839,20 @@ def confirm_cross(db, data: CrossConfirmIn, actor: str) -> dict:
             )
 
         found_station = q["found_station"]
-        # 一次跨单确认：结清原缺箱 + 入当前站可用（原子完成）
-        _transition_box(conn, q["box_code"], "MISSING",
-                        "AVAILABLE", found_station)
+        # 一次跨单确认：结清原缺箱 + 入当前站可用（原子完成）；
+        # 若该箱正处于维修停用，则只登记实物去向，继续保持停用
+        box_now = conn.execute(
+            "SELECT * FROM boxes WHERE code = ?", (q["box_code"],)
+        ).fetchone()
+        disabled = box_now is not None and box_now["state"] == "DISABLED"
+        if not disabled:
+            _transition_box(conn, q["box_code"], "MISSING",
+                            "AVAILABLE", found_station)
+        else:
+            conn.execute(
+                "UPDATE boxes SET station_code = ? WHERE code = ?"
+                " AND state = 'DISABLED'", (found_station, q["box_code"]),
+            )
         conn.execute(
             "UPDATE manifest_lines SET status = 'CROSS_RESOLVED',"
             " resolved_at = ? WHERE manifest_id = ? AND box_code = ?",
@@ -746,8 +865,11 @@ def confirm_cross(db, data: CrossConfirmIn, actor: str) -> dict:
         )
         detail_to = (
             f"隔离箱 {q['box_code']} 经调度确认实际来自在途箱单 "
-            f"{data.source_manifest_id} 的缺箱，跨单结清并释放入本站可用。"
-            f"理由：{data.reason}"
+            f"{data.source_manifest_id} 的缺箱，跨单结清并登记实物在 "
+            f"{found_station}"
+            + ("；箱仍因维修工单停用，不恢复可用" if disabled
+               else "并释放入本站可用")
+            + f"。理由：{data.reason}"
         )
         detail_from = (
             f"本箱单缺箱 {q['box_code']} 经调度确认实物在 {found_station}"
@@ -834,6 +956,18 @@ def get_availability(db, station_code: str) -> dict:
         ).fetchall()
         locked_codes = [r["code"] for r in locked_rows]
 
+        # 维修停用箱不计入可用量，单独列出便于站点核对（按停用登记站归属）
+        disabled_rows = conn.execute(
+            "SELECT DISTINCT m.box_code FROM repair_work_order_boxes m"
+            " JOIN repair_work_orders w ON w.id = m.work_order_id"
+            " JOIN boxes b ON b.code = m.box_code"
+            " WHERE w.active = 1 AND m.released_at IS NULL"
+            " AND b.state = 'DISABLED'"
+            " AND (m.station_at_disable = ? OR b.station_code = ?)"
+            " ORDER BY m.box_code", (station_code, station_code),
+        ).fetchall()
+        disabled_codes = [r["box_code"] for r in disabled_rows]
+
         # 计算“一次普通发运最多可移出多少箱”：在保证所有未签票有效预约
         # 仍可同时兑现的前提下，对本站 AVAILABLE 容量求最大可减量。
         now = datetime.now(timezone.utc)
@@ -863,6 +997,9 @@ def get_availability(db, station_code: str) -> dict:
             # 普通发运容量
             "max_shippable_count": max_ship,
             "shippable_boxes": codes[:max_ship],
+            # 维修停用：不计入可用量，单列便于核对
+            "disabled_count": len(disabled_codes),
+            "disabled_boxes": disabled_codes,
             # 兼容性别名字段
             "free_count": len(codes),
             "shippable_count": max_ship,
@@ -917,6 +1054,11 @@ _BOX_STATE_ALIASES = {
     "WITH_CUSTOMER": "LENT",
     "RESERVED": "LOCKED",
     "TICKETED": "LOCKED",
+    "DISABLE": "DISABLED",
+    "DISABLED_FOR_REPAIR": "DISABLED",
+    "REPAIR": "DISABLED",
+    "MAINTENANCE": "DISABLED",
+    "OUT_OF_SERVICE": "DISABLED",
 }
 
 
@@ -1023,8 +1165,12 @@ def _get_ticket_any(conn: sqlite3.Connection, key: str) -> sqlite3.Row:
         (key, key),
     ).fetchone()
     if r is not None:
+        # 一个预约可能先有作废旧票、再重签新票：优先取当前有效票
         row = conn.execute(
-            "SELECT * FROM pickup_tickets WHERE reservation_id = ?",
+            "SELECT * FROM pickup_tickets WHERE reservation_id = ?"
+            " ORDER BY CASE status WHEN 'ISSUED' THEN 0 WHEN 'DELIVERED'"
+            " THEN 1 WHEN 'RETURNED' THEN 2 ELSE 3 END, created_at DESC, id DESC"
+            " LIMIT 1",
             (r["id"],),
         ).fetchone()
         if row is not None:
@@ -1097,7 +1243,15 @@ def _reservation_dict(conn: sqlite3.Connection,
         ).fetchall()
     ]
     t = conn.execute(
-        "SELECT * FROM pickup_tickets WHERE reservation_id = ?", (r["id"],)
+        "SELECT * FROM pickup_tickets WHERE reservation_id = ?"
+        " ORDER BY CASE status WHEN 'ISSUED' THEN 0 WHEN 'DELIVERED' THEN 1"
+        " WHEN 'RETURNED' THEN 2 ELSE 3 END, created_at DESC, id DESC"
+        " LIMIT 1", (r["id"],)
+    ).fetchone()
+    active_t = conn.execute(
+        "SELECT * FROM pickup_tickets WHERE reservation_id = ?"
+        " AND status IN ('ISSUED','DELIVERED','RETURNED')"
+        " ORDER BY created_at DESC, id DESC LIMIT 1", (r["id"],)
     ).fetchone()
     d = {k: r[k] for k in r.keys()}
     d["allowed_stations"] = stations
@@ -1110,13 +1264,29 @@ def _reservation_dict(conn: sqlite3.Connection,
     d["customer"] = r["customer_code"]
     d["code"] = r["reservation_no"]
     d["no"] = r["reservation_no"]
-    d["ticketed"] = t is not None and t["status"] in (
-        "ISSUED", "DELIVERED", "RETURNED"
-    )
+    d["ticketed"] = active_t is not None
     d["signed"] = d["ticketed"]
     d["has_ticket"] = t is not None
-    d["ticket_id"] = t["id"] if t is not None else None
-    d["ticket"] = _ticket_dict(conn, t) if t is not None else None
+    d["has_valid_ticket"] = active_t is not None
+    d["ticket_id"] = active_t["id"] if active_t is not None else None
+    d["ticket"] = (
+        _ticket_dict(conn, active_t) if active_t is not None
+        else (_ticket_dict(conn, t) if t is not None else None)
+    )
+    flag = conn.execute(
+        "SELECT * FROM reservation_rebook_flags WHERE reservation_id = ?"
+        " AND cleared_at IS NULL", (r["id"],),
+    ).fetchone()
+    d["needs_rebook"] = flag is not None
+    d["rebook"] = dict(flag) if flag is not None else None
+    d["voided_ticket_id"] = None
+    voiding = conn.execute(
+        "SELECT * FROM pickup_ticket_voidings WHERE reservation_id = ?"
+        " ORDER BY id DESC LIMIT 1", (r["id"],),
+    ).fetchone()
+    if voiding is not None:
+        d["voided_ticket_id"] = voiding["ticket_id"]
+        d["lost_ticket_due_to_disable"] = True
     # 兼容 {"reservation": {...}} 包裹式取值（快照，无自引用环）
     d["reservation"] = dict(d)
     return d
@@ -1269,7 +1439,8 @@ def cancel_reservation(db, key: str, actor: str = "dispatch",
         rid = r["id"]
         ts = _now()
         ticket = conn.execute(
-            "SELECT * FROM pickup_tickets WHERE reservation_id = ?", (rid,)
+            "SELECT * FROM pickup_tickets WHERE reservation_id = ?"
+            " AND status IN ('ISSUED','DELIVERED','RETURNED')", (rid,)
         ).fetchone()
         released: list[str] = []
         if ticket is not None and ticket["status"] == "ISSUED":
@@ -1302,6 +1473,12 @@ def cancel_reservation(db, key: str, actor: str = "dispatch",
             "UPDATE customer_reservations SET status = 'CANCELLED',"
             " cancelled_at = ?, cancel_reason = ? WHERE id = ?",
             (ts, reason, rid),
+        )
+        # 取消后清除“待改约”标记：预约已不再有效，不再需要改约
+        conn.execute(
+            "UPDATE reservation_rebook_flags SET cleared_at = ?,"
+            " cleared_reason = '预约已取消' WHERE reservation_id = ?"
+            " AND cleared_at IS NULL", (ts, rid),
         )
         for st in conn.execute(
             "SELECT station_code FROM reservation_stations"
@@ -1364,16 +1541,32 @@ def issue_ticket(db, key: str, payload: Optional[dict], actor: str,
             raise conflict("预约已过最晚取箱时间失效，不能签发取箱票")
         if r["status"] == "DELIVERED":
             raise conflict("预约已交付，取箱票已签发并交付，不能重复签票")
+        rebook_flag = conn.execute(
+            "SELECT 1 FROM reservation_rebook_flags WHERE reservation_id = ?"
+            " AND cleared_at IS NULL", (rid,),
+        ).fetchone()
+        if rebook_flag is not None:
+            raise conflict(
+                f"预约 {r['reservation_no']} 处于待改约状态（可用量不足），"
+                "需先由调度在原期限内恢复后才能重新签票"
+            )
 
         old_ticket = conn.execute(
-            "SELECT * FROM pickup_tickets WHERE reservation_id = ?", (rid,)
+            "SELECT * FROM pickup_tickets WHERE reservation_id = ?"
+            " AND status IN ('ISSUED','DELIVERED','RETURNED')", (rid,),
         ).fetchone()
         if old_ticket is not None:
             raise conflict(
-                f"预约 {r['reservation_no']} 已签发取箱票 "
+                f"预约 {r['reservation_no']} 已签发有效取箱票 "
                 f"{old_ticket['id']}（{old_ticket['status']}），"
                 "不能重复签发或重复锁定箱号"
             )
+        # 因维修停用整票作废后重签：必须使用新票号（_new_id 每次新生成），
+        # 旧票记录保留但其状态为 CANCELLED，绝不复活。
+        lost_voiding = conn.execute(
+            "SELECT * FROM pickup_ticket_voidings WHERE reservation_id = ?"
+            " ORDER BY id DESC LIMIT 1", (rid,),
+        ).fetchone()
 
         need = int(r["box_count"])
         if requested:
@@ -1453,6 +1646,9 @@ def issue_ticket(db, key: str, payload: Optional[dict], actor: str,
         out["reservation_no"] = r["reservation_no"]
         out["customer_code"] = r["customer_code"]
         out["latest_pickup_at"] = r["latest_pickup_at"]
+        if lost_voiding is not None:
+            out["reissued_after_void"] = True
+            out["previous_voided_ticket_id"] = lost_voiding["ticket_id"]
         _idem_store(conn, idem_key, out)
         return out
 
@@ -1471,6 +1667,24 @@ def deliver_ticket(db, key: str, payload: Optional[dict], actor: str,
         _expire_due(conn)
         t = _get_ticket_any(conn, key)
         tid = t["id"]
+
+        # 失票重签后必须凭**新票号**交付：不接受只报预约号，也不接受旧票。
+        # 若 key 不是本票票号而是预约号/预约 id，且该预约存在作废票记录，
+        # 则拒绝，要求指明当前有效新票号。
+        key_is_ticket_id = conn.execute(
+            "SELECT 1 FROM pickup_tickets WHERE id = ?", (key,)
+        ).fetchone() is not None
+        if not key_is_ticket_id:
+            prior_void = conn.execute(
+                "SELECT 1 FROM pickup_ticket_voidings WHERE reservation_id = ?",
+                (t["reservation_id"],),
+            ).fetchone()
+            if prior_void is not None:
+                raise conflict(
+                    f"预约 {t['reservation_id']} 的原取箱票已因维修停用作废，"
+                    f"交付必须使用重签后的新票号（当前有效票 {tid}），"
+                    "不能只报预约号或凭旧票交付"
+                )
 
         if station_code is not None and t["station_code"] != station_code:
             raise forbidden(
@@ -1610,8 +1824,19 @@ def return_ticket_boxes(db, key: str, payload: Optional[dict], actor: str,
                     "并非已交付未还，不能收回"
                 )
 
-            # 条件迁移兜底：只有当前确实 LENT 在外的箱才能收回本站
-            _transition_box(conn, code, "LENT", "AVAILABLE", station_code)
+            # 条件迁移兜底：只有当前确实 LENT 在外的箱才能收回本站。
+            # 维修停用箱仍按实物归还登记去向，但保持停用，不提前变成可用。
+            box_now = conn.execute(
+                "SELECT * FROM boxes WHERE code = ?", (code,)
+            ).fetchone()
+            disabled = box_now is not None and box_now["state"] == "DISABLED"
+            if not disabled:
+                _transition_box(conn, code, "LENT", "AVAILABLE", station_code)
+            else:
+                conn.execute(
+                    "UPDATE boxes SET station_code = ? WHERE code = ?"
+                    " AND state = 'DISABLED'", (station_code, code),
+                )
             conn.execute(
                 "UPDATE ticket_boxes SET status = 'RETURNED',"
                 " returned_at = ?, return_station_code = ?, return_note = ?"
@@ -1619,11 +1844,18 @@ def return_ticket_boxes(db, key: str, payload: Optional[dict], actor: str,
                 (ts, station_code, note, tb["id"]),
             )
             returned.append(code)
-            _log(conn, "BOX_RETURNED_FROM_CUSTOMER", actor,
-                 f"按原取箱票 {tid} 分批收回箱 {code}，实收并恢复 "
-                 f"{station_code} 可用库存",
-                 station_code=station_code, box_code=code,
-                 reservation_id=rid, ticket_id=tid)
+            if disabled:
+                _log(conn, "BOX_RETURNED_WHILE_DISABLED", actor,
+                     f"按原取箱票 {tid} 收回维修停用箱 {code}，登记实物归还"
+                     f"至 {station_code}；箱仍保持停用，验收合格前不恢复可用",
+                     station_code=station_code, box_code=code,
+                     reservation_id=rid, ticket_id=tid)
+            else:
+                _log(conn, "BOX_RETURNED_FROM_CUSTOMER", actor,
+                     f"按原取箱票 {tid} 分批收回箱 {code}，实收并恢复 "
+                     f"{station_code} 可用库存",
+                     station_code=station_code, box_code=code,
+                     reservation_id=rid, ticket_id=tid)
 
         remaining = conn.execute(
             "SELECT COUNT(*) AS n FROM ticket_boxes WHERE ticket_id = ?"

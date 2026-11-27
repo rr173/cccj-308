@@ -207,20 +207,105 @@ curl "localhost:8000/api/dispatch/billing/bills?customer_code=C001" \
 `PENDING → ISSUED`）。均为 `CREATE TABLE IF NOT EXISTS`，旧库打开时自动补建，
 不影响原有表与接口行为。
 
+## 周转箱维修停用工单（新增）
+
+物流站发现一批周转箱存在质量问题时，调度按**工单号**登记已登记箱号与原因，
+立即停用这些箱，同时查询受影响、需要改约的客户预约。**停用跟着箱走**，且登记
+不会因为“会保住某预约”而被拒绝。
+
+### 规则与实现映射
+
+| 需求 | 实现方式 |
+| --- | --- |
+| 调度按工单号提交箱号和原因 | `POST /api/dispatch/repair-orders`（body：`work_order_no`/`box_codes`/`reason`）；工单号业务唯一，同号重复提交幂等回放 |
+| 在库、锁票、在途、待查、已借出的箱都能停用 | `boxes.state` 增加 `DISABLED`；`_disable_box` 对 `AVAILABLE/LOCKED/IN_TRANSIT/MISSING/LENT` 全部可迁移，保留原站供日后验收 |
+| 不能为了保住预约而拒绝停用 | 登记停用**不做任何可行性校验**，先停用再处理预约 |
+| 停用箱不计入可用量，不能签票/交付/普通发运 | 供给只统计 `AVAILABLE`；签票、交付、制单都有状态条件 UPDATE，`DISABLED` 直接被挡（409） |
+| 原发运实收/差异照常记实物去向，不把停用当丢箱 | 开封/补扫/调度退回/跨单确认遇到 `DISABLED` 时**只登记行项与实物到站站**，箱保持停用 |
+| 原借箱票归还照常记实物去向，不当作提前归还 | 还箱遇到 `DISABLED` 时行项记 `RETURNED`、记录回收站，箱仍停用，验收后才可用 |
+| 只有实物确认在站、未锁票/借出才能按工单+箱号验收 | `POST /api/station/repair-orders/accept`；`LOCKED/LENT` 一律 409；`DISABLED` 还须目标站是登记站/到站实收站/跨单释放站 |
+| 隔离扫描本身不能作为确认在站的依据 | 到站判定只看箱单 `RECEIVED` 与跨单 `RELEASED`，隔离中的 `QUARANTINED` 扫描不计 |
+| 同一箱可涉及多张工单，清一张不放行其他 | `repair_work_order_boxes` 每箱每工单一条未验收标记；仅当该箱**全部**未验收标记清空才恢复可用 |
+| 所有工单都已验收的在站箱才重新可用 | 逐箱解锁后若 `_active_disable_markers` 为空且箱为 `DISABLED`，`DISABLED → AVAILABLE` 到验收站 |
+| 未交付取箱票含停用箱就整票作废、解除同票其他箱锁定 | `_void_ticket`：原票置 `CANCELLED` 并保留记录，非停用箱 `LOCKED → AVAILABLE`，停用箱保持停用；写 `pickup_ticket_voidings` |
+| 不涉及停用箱的有效票保持不变 | 仅对含停用箱的 `ISSUED` 票执行作废 |
+| 对仍有效、无有效票的已确认预约按（首次确认时间，预约号升序）保留 | `_rebook_competing_reservations`：按 `confirmed_at`/`reservation_no` 升序逐个做全局可行性，可行保留，否则标记待改约 |
+| 待改约预约不再占用可用量 | 待改约标记的预约被 `_unsigned_demands` 排除，且不能签票 |
+| 调度可在原期限内恢复待改约，但不能挤掉其他确认预约 | `POST /api/dispatch/reservations/{号}/rebook`：与所有保留中预约重做可行性，不通过 409；过期/取消/已交付不可恢复 |
+| 恢复供给不自动恢复预约、不复活旧票 | 验收只恢复箱可用；预约仍需显式恢复与重新签票；旧票 `CANCELLED` 不回滚 |
+| 失票后保留原票记录，可重新签票但必须用新票号 | 移除 `pickup_tickets.reservation_id` 的列级 UNIQUE（旧库自动重建表），改由“有效票”部分唯一索引约束；`issue_ticket` 每次生成新票号 |
+| 不能凭旧票或只报预约号代替新票交付 | 交付若只报预约号且该预约有作废票记录 -> 409；旧票状态 `CANCELLED` 不能交付 |
+| 调度看全局，站点只看与本站有关的箱/工单/票 | 站点工单列表与详情按登记站/到站站/验收站过滤；`box_trace` 无关联返回 403；受影响预约再按 `allowed_stations`/签票站过滤 |
+| 工单/验收重试不重复生效 | 工单号 `UNIQUE` + `INSERT OR IGNORE`；已验收标记重复提交回放 `repeated:true` |
+| 停用/签票/交付/到站竞跑结果与某个串行顺序一致 | 全量写走进程锁 + `BEGIN IMMEDIATE`，状态迁移用条件 UPDATE 校验 `rowcount` |
+| 重启不丢仍生效的停用或重新启用已作废票 | 停用标记/作废票/待改约标记全部持久化；旧票 `CANCELLED` 不会被过期清扫或重启复活 |
+| 沿用现有数据库与接口，不改真实借还与已出账单 | 新增表 `CREATE TABLE IF NOT EXISTS` 自动补建；计费只读逻辑未改 |
+
+箱状态新增：
+
+```
+AVAILABLE / LOCKED / IN_TRANSIT / MISSING / LENT
+        └──────────── 登记维修停用 ────────────▶ DISABLED（保留原站）
+                                    验收（实物在站且全部工单通过）──▶ AVAILABLE(验收站)
+```
+
+### 维修停用主要接口
+
+| 方法 | 路径 | 身份 | 说明 |
+| --- | --- | --- | --- |
+| POST | `/api/dispatch/repair-orders` | 调度 | 按工单号登记停用箱与原因（别名 `repair-work-orders`、`maintenance-orders`） |
+| GET | `/api/dispatch/repair-orders[?box_code=&status=&station_code=]` | 调度 | 工单列表（含逐箱验收状态与受影响预约） |
+| GET | `/api/dispatch/repair-orders/{工单号或id}` | 调度 | 工单详情 |
+| GET | `/api/dispatch/boxes/{箱号}/trace` | 调度 | 单箱当前去向 + 尚待验收工单 + 受影响的预约 + 可验收站点 |
+| POST | `/api/station/repair-orders/accept` | 站点 | 按工单号+箱号登记验收合格（body：`work_order_no`/`box_code`） |
+| GET | `/api/station/repair-orders[?box_code=&status=]` | 站点 | 与本站有关的工单（箱/预约按站过滤） |
+| GET | `/api/station/boxes/{箱号}/trace` | 站点 | 与本站有关的箱去向；无关返回 403 |
+| POST | `/api/dispatch/reservations/{号}/rebook` | 调度 | 在原期限内恢复待改约预约（不可挤掉其他确认预约） |
+
+```bash
+# 1. 调度登记停用工单：B1 B2 有质量问题
+curl -X POST localhost:8000/api/dispatch/repair-orders \
+  -H "X-Dispatch-Token: dispatch-secret" -H "Content-Type: application/json" \
+  -d '{"work_order_no":"WO-20261127-01","box_codes":["B1","B2"],"reason":"箱体开裂"}'
+
+# 2. 查某只箱当前去向、待验收工单与受影响预约
+curl localhost:8000/api/dispatch/boxes/B1/trace -H "X-Dispatch-Token: dispatch-secret"
+
+# 3. 实物已确认在 S1，按工单+箱号验收合格
+curl -X POST localhost:8000/api/station/repair-orders/accept \
+  -H "X-Station-Code: S1" -H "Content-Type: application/json" \
+  -d '{"work_order_no":"WO-20261127-01","box_code":"B1"}'
+
+# 4. 调度在原期限内恢复被标“待改约”的预约（须不挤掉其他确认预约）
+curl -X POST localhost:8000/api/dispatch/reservations/R2026112701/rebook \
+  -H "X-Dispatch-Token: dispatch-secret" -H "Content-Type: application/json" \
+  -d '{"reason":"替换箱已就位"}'
+```
+
+### 新增表
+
+`repair_work_orders`（工单头，`active` 表示仍生效）、
+`repair_work_order_boxes`（工单×箱的停用/验收标记，逐箱 `released_at`）、
+`pickup_ticket_voidings`（因停用整票作废的原票记录，保留旧票）、
+`reservation_rebook_flags`（待改约标记，历史保留、生效唯一）、
+`repair_work_order_impacts`（工单“本次受影响预约”关联，供按箱/按工单查询）。
+均为 `CREATE TABLE IF NOT EXISTS`；`correction_events` 增补 `work_order_id` 列。
+
 ## 目录结构
 
 ```
 app/
-  database.py    # SQLite 连接、schema（含借箱与月结表）、旧库无损迁移、进程锁 + BEGIN IMMEDIATE 事务
+  database.py    # SQLite 连接、schema（含借箱/维修停用/月结表）、旧库无损迁移、进程锁 + BEGIN IMMEDIATE 事务
   feasibility.py # 多预约×允许站点的“同时可兑现”精确求解与最大可移箱量
+  repair.py      # 维修停用工单：登记停用、逐箱验收、整票作废、待改约保留与恢复
   billing.py     # 占用费箱日/免费额度、计费更正、历史差额与顺序关账
   schemas.py     # Pydantic 请求/响应模型与宽容字段提取
   errors.py      # 带 HTTP 状态码的业务错误
   deps.py        # 站点/调度鉴权依赖
-  services.py    # 全部业务事务与状态机（交接 + 借箱预约/票/借还）
-  routers.py     # 站点端 / 调度端路由（含常见命名别名与月结接口）
+  services.py    # 全部业务事务与状态机（交接 + 借箱预约/票/借还，含停用箱实物去向特判）
+  routers.py     # 站点端 / 调度端路由（含常见命名别名、维修停用与月结接口）
   main.py        # 应用工厂与入口
-tests/          # 57 个 pytest 用例（含借箱可行性、竞争、重启与月结计费）
+tests/          # pytest 用例（交接、借箱、月结、维修停用、竞争与重启）
 scripts/        # 冒烟脚本与跨重启检查脚本
 ```
 
@@ -301,7 +386,7 @@ curl -X POST localhost:8000/api/dispatch/confirm-cross \
 ## 测试
 
 ```bash
-PYTHONPATH="$PWD/.pydeps:$PWD" python3 -m pytest -q          # 57 passed
+PYTHONPATH="$PWD/.pydeps:$PWD" python3 -m pytest -q          # 78 passed
 python3 -I scripts/smoke.py            # 需先启动 uvicorn（端口 8777）
 python3 -I scripts/restart_check.py    # 真实进程重启 + DB 不变量检查
 ```

@@ -5,7 +5,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, Header, Request
 
-from . import billing, services
+from . import billing, repair, services
 from .deps import require_dispatch, require_station
 from .schemas import (
     ActionResult,
@@ -20,6 +20,7 @@ from .schemas import (
     OpeningIn,
     OpeningResult,
     QuarantineOut,
+    ReservationRebookIn,
     ReturnConfirmIn,
     StationIn,
     StationOut,
@@ -604,6 +605,110 @@ async def station_return(
         request.app.state.db, key, body, f"station:{station}", station,
         _idem(idempotency_key),
     )
+
+
+# ======================================================================
+# 调度端：周转箱维修停用工单
+# ======================================================================
+
+@dispatch_router.post("/repair-orders", status_code=201)
+@dispatch_router.post("/repair-work-orders", status_code=201)
+@dispatch_router.post("/maintenance-orders", status_code=201)
+async def dispatch_create_repair_order(
+    request: Request,
+    _: str = Depends(require_dispatch),
+):
+    body = await _json_body(request)
+    return repair.disable_boxes(request.app.state.db, body, "dispatch")
+
+
+@dispatch_router.get("/repair-orders")
+@dispatch_router.get("/repair-work-orders")
+@dispatch_router.get("/maintenance-orders")
+async def dispatch_list_repair_orders(
+    request: Request,
+    box_code: Optional[str] = None,
+    status: Optional[str] = None,
+    station_code: Optional[str] = None,
+    _: str = Depends(require_dispatch),
+):
+    return repair.list_work_orders(
+        request.app.state.db, box_code, status, station_code
+    )
+
+
+@dispatch_router.get("/repair-orders/{key}")
+@dispatch_router.get("/repair-work-orders/{key}")
+@dispatch_router.get("/maintenance-orders/{key}")
+async def dispatch_get_repair_order(
+    key: str,
+    request: Request,
+    _: str = Depends(require_dispatch),
+):
+    return repair.get_work_order(request.app.state.db, key)
+
+
+@dispatch_router.get("/boxes/{box_code}/trace")
+@dispatch_router.get("/boxes/{box_code}/repair")
+async def dispatch_box_trace(
+    box_code: str,
+    request: Request,
+    _: str = Depends(require_dispatch),
+):
+    return repair.box_trace(request.app.state.db, box_code)
+
+
+@dispatch_router.post("/reservations/{key}/rebook")
+@dispatch_router.post("/borrow-reservations/{key}/rebook")
+@dispatch_router.post("/reservations/{key}/restore")
+async def dispatch_rebook_reservation(
+    key: str,
+    request: Request,
+    _: str = Depends(require_dispatch),
+):
+    body = await _json_body(request)
+    return repair.rebook_reservation(
+        request.app.state.db, key, "dispatch", body.get("reason")
+    )
+
+
+# ======================================================================
+# 站点端：维修验收（只对与本店相关的箱/工单可见）
+# ======================================================================
+
+@station_router.post("/repair-orders/accept")
+@station_router.post("/repair-work-orders/accept")
+@station_router.post("/maintenance-orders/accept")
+async def station_accept_repair_box(
+    request: Request,
+    station: str = Depends(require_station),
+):
+    body = await _json_body(request)
+    return repair.accept_box(
+        request.app.state.db, body, f"station:{station}", station
+    )
+
+
+@station_router.get("/repair-orders")
+@station_router.get("/repair-work-orders")
+async def station_list_repair_orders(
+    request: Request,
+    box_code: Optional[str] = None,
+    status: Optional[str] = None,
+    station: str = Depends(require_station),
+):
+    return repair.list_work_orders(
+        request.app.state.db, box_code, status, station
+    )
+
+
+@station_router.get("/boxes/{box_code}/trace")
+async def station_box_trace(
+    box_code: str,
+    request: Request,
+    station: str = Depends(require_station),
+):
+    return repair.box_trace(request.app.state.db, box_code, station)
 
 
 # ======================================================================

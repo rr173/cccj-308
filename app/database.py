@@ -24,11 +24,12 @@ CREATE TABLE IF NOT EXISTS boxes (
     -- AVAILABLE 在站可用 / IN_TRANSIT 在途 / MISSING 缺箱待查 /
     -- RETURNING 调度确认退回中（保留）/
     -- LOCKED 已签取箱票锁定在签票站、待交付 /
-    -- LENT 已交付借箱客户、尚未归还
+    -- LENT 已交付借箱客户、尚未归还 /
+    -- DISABLED 维修停用（停用跟随箱走；实物去向由工单/票/箱单另行记录）
     state        TEXT NOT NULL CHECK (state IN
                  ('AVAILABLE', 'IN_TRANSIT', 'MISSING', 'RETURNING',
-                  'LOCKED', 'LENT')),
-    -- AVAILABLE / LOCKED 时指向持有/锁定站；在途/待查/借出时为 NULL
+                  'LOCKED', 'LENT', 'DISABLED')),
+    -- AVAILABLE / LOCKED / DISABLED 时记录所在/原站；在途/待查/借出时为 NULL
     station_code TEXT REFERENCES stations(code),
     created_at   TEXT NOT NULL
 );
@@ -107,13 +108,16 @@ CREATE TABLE IF NOT EXISTS correction_events (
     detail       TEXT NOT NULL,
     created_at   TEXT NOT NULL,
     reservation_id TEXT,
-    ticket_id      TEXT
+    ticket_id      TEXT,
+    work_order_id  TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_events_station ON correction_events(station_code);
 CREATE INDEX IF NOT EXISTS idx_events_manifest ON correction_events(manifest_id);
 CREATE INDEX IF NOT EXISTS idx_events_reservation
     ON correction_events(reservation_id);
 CREATE INDEX IF NOT EXISTS idx_events_ticket ON correction_events(ticket_id);
+CREATE INDEX IF NOT EXISTS idx_events_work_order
+    ON correction_events(work_order_id);
 
 -- 幂等请求回放（与业务写在同一事务内落库）
 CREATE TABLE IF NOT EXISTS idempotent_requests (
@@ -153,12 +157,14 @@ CREATE TABLE IF NOT EXISTS reservation_stations (
     PRIMARY KEY (reservation_id, station_code)
 );
 
--- 取箱票：一个预约至多一张（reservation_id 唯一）
+-- 取箱票：一个预约当前至多一张有效票。因维修停用整票作废后，原票记录
+-- 必须保留，同时允许同一预约重新签发**新票号**——故 reservation_id 不再
+-- 加 UNIQUE 约束，改用“有效票”部分唯一索引兜底。
 -- ISSUED 已签发待交付 / DELIVERED 已交付（仍可分批收回）/
--- CANCELLED 随预约取消 / EXPIRED 随预约过期失效
+-- CANCELLED 随预约取消或因停用整票作废 / EXPIRED 随预约过期失效
 CREATE TABLE IF NOT EXISTS pickup_tickets (
     id              TEXT PRIMARY KEY,
-    reservation_id  TEXT NOT NULL UNIQUE
+    reservation_id  TEXT NOT NULL
                     REFERENCES customer_reservations(id),
     station_code    TEXT NOT NULL REFERENCES stations(code),
     status          TEXT NOT NULL CHECK (status IN
@@ -174,6 +180,12 @@ CREATE TABLE IF NOT EXISTS pickup_tickets (
 );
 CREATE INDEX IF NOT EXISTS idx_tickets_station
     ON pickup_tickets(station_code, status);
+CREATE INDEX IF NOT EXISTS idx_tickets_reservation
+    ON pickup_tickets(reservation_id, status);
+-- 同一预约同一时刻至多一张有效票（作废/过期的旧票保留但不再占位）
+CREATE UNIQUE INDEX IF NOT EXISTS uq_ticket_active_reservation
+    ON pickup_tickets(reservation_id)
+    WHERE status IN ('ISSUED', 'DELIVERED', 'RETURNED');
 
 -- 票内整组箱及其借还轨迹。
 -- LOCKED 签票锁定 / DELIVERED 已交付尚在外 / RETURNED 已收回 /
@@ -203,6 +215,100 @@ CREATE INDEX IF NOT EXISTS idx_ticket_boxes_status
 CREATE UNIQUE INDEX IF NOT EXISTS uq_ticket_box_active
     ON ticket_boxes(box_code)
     WHERE status IN ('LOCKED', 'DELIVERED');
+
+-- ==================================================================
+-- 周转箱维修停用工单（停用跟随箱走，验收合格才解除）
+-- ==================================================================
+
+-- 调度按工单号登记的维修停用工单。active=1 表示该工单当前仍要求
+-- 工单内尚未验收的箱保持停用；同一工单号重试不重复生效。
+CREATE TABLE IF NOT EXISTS repair_work_orders (
+    id              TEXT PRIMARY KEY,
+    work_order_no   TEXT NOT NULL UNIQUE,
+    reason          TEXT NOT NULL,
+    status          TEXT NOT NULL CHECK (status IN ('ACTIVE', 'CLEARED')),
+    active          INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    actor           TEXT,
+    created_at      TEXT NOT NULL,
+    cleared_at      TEXT,
+    cleared_reason  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_repair_orders_active
+    ON repair_work_orders(active, work_order_no);
+
+-- 工单登记停用的箱。每只箱对每张工单至多一条；released_at 非空表示
+-- 该箱已就该工单验收合格。acceptance_station 记录验收确认在站的站点
+-- （登记时在库/锁票则为其所在站；在途/待查/借出则为空，须实物到站后
+-- 才能验收）。
+CREATE TABLE IF NOT EXISTS repair_work_order_boxes (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    work_order_id      TEXT NOT NULL REFERENCES repair_work_orders(id),
+    box_code           TEXT NOT NULL,
+    state_at_disable   TEXT NOT NULL,
+    station_at_disable TEXT,
+    registered_at      TEXT NOT NULL,
+    released_at        TEXT,
+    acceptance_station TEXT REFERENCES stations(code),
+    UNIQUE (work_order_id, box_code)
+);
+CREATE INDEX IF NOT EXISTS idx_repair_order_boxes_box
+    ON repair_work_order_boxes(box_code, released_at);
+CREATE INDEX IF NOT EXISTS idx_repair_order_boxes_order
+    ON repair_work_order_boxes(work_order_id, released_at);
+
+-- 因维修停用而整票作废的取箱票：保留原票记录，解除同票其他箱的锁定，
+-- 但不重新启用该票。affected_boxes 为触发作废的停用箱（JSON 数组）。
+CREATE TABLE IF NOT EXISTS pickup_ticket_voidings (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket_id      TEXT NOT NULL UNIQUE REFERENCES pickup_tickets(id),
+    reservation_id TEXT NOT NULL REFERENCES customer_reservations(id),
+    work_order_id  TEXT NOT NULL REFERENCES repair_work_orders(id),
+    affected_boxes TEXT NOT NULL,
+    reason         TEXT,
+    created_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ticket_voidings_reservation
+    ON pickup_ticket_voidings(reservation_id);
+
+-- 因停用而失去有效票、被标记为“待改约”的预约；调度可在原取箱期限内
+-- 恢复，恢复后不自动签票、不复活旧票。
+CREATE TABLE IF NOT EXISTS reservation_rebook_flags (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    reservation_id TEXT NOT NULL
+                   REFERENCES customer_reservations(id),
+    trigger_box    TEXT NOT NULL,
+    work_order_id  TEXT,
+    reason         TEXT,
+    created_at     TEXT NOT NULL,
+    cleared_at     TEXT,
+    cleared_reason TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_rebook_flags_active
+    ON reservation_rebook_flags(cleared_at);
+-- 同一预约同一时刻至多一个生效的“待改约”标记；历史标记保留审计。
+-- 允许恢复后再次因新的停用故障被重新标记。
+CREATE UNIQUE INDEX IF NOT EXISTS uq_rebook_flag_active
+    ON reservation_rebook_flags(reservation_id)
+    WHERE cleared_at IS NULL;
+
+-- 维修停用工单“本次受影响的预约”关联（含失票、票内包含停用箱、被标
+-- 待改约等关系），供按箱/按工单查询。
+CREATE TABLE IF NOT EXISTS repair_work_order_impacts (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    work_order_id  TEXT NOT NULL REFERENCES repair_work_orders(id),
+    reservation_id TEXT NOT NULL REFERENCES customer_reservations(id),
+    box_code       TEXT,
+    ticket_id      TEXT,
+    relation       TEXT NOT NULL,
+    created_at     TEXT NOT NULL,
+    UNIQUE (work_order_id, reservation_id, box_code, relation)
+);
+CREATE INDEX IF NOT EXISTS idx_repair_impacts_order
+    ON repair_work_order_impacts(work_order_id);
+CREATE INDEX IF NOT EXISTS idx_repair_impacts_reservation
+    ON repair_work_order_impacts(reservation_id);
+CREATE INDEX IF NOT EXISTS idx_repair_impacts_box
+    ON repair_work_order_impacts(box_code);
 
 -- ==================================================================
 -- 月结计费（只读借还记录，绝不回写库存/原票）
@@ -320,7 +426,7 @@ CREATE TABLE _boxes_new (
     code         TEXT PRIMARY KEY,
     state        TEXT NOT NULL CHECK (state IN
                  ('AVAILABLE', 'IN_TRANSIT', 'MISSING', 'RETURNING',
-                  'LOCKED', 'LENT')),
+                  'LOCKED', 'LENT', 'DISABLED')),
     station_code TEXT REFERENCES stations(code),
     created_at   TEXT NOT NULL
 );
@@ -328,6 +434,39 @@ INSERT INTO _boxes_new (code, state, station_code, created_at)
     SELECT code, state, station_code, created_at FROM boxes;
 DROP TABLE boxes;
 ALTER TABLE _boxes_new RENAME TO boxes;
+COMMIT;
+"""
+
+
+# 旧库 pickup_tickets.reservation_id 带 UNIQUE，导致失票后无法用新票号
+# 重新签票。SQLite 不能删列级 UNIQUE，按官方推荐流程重建表；原票记录与
+# 全部数据原样保留，改由“有效票”部分唯一索引兜底。
+_TICKETS_RESIGN_MIGRATION = """
+BEGIN IMMEDIATE;
+CREATE TABLE _tickets_new (
+    id              TEXT PRIMARY KEY,
+    reservation_id  TEXT NOT NULL
+                    REFERENCES customer_reservations(id),
+    station_code    TEXT NOT NULL REFERENCES stations(code),
+    status          TEXT NOT NULL CHECK (status IN
+                    ('ISSUED', 'DELIVERED', 'RETURNED',
+                     'CANCELLED', 'EXPIRED')),
+    idempotency_key TEXT,
+    note            TEXT,
+    created_at      TEXT NOT NULL,
+    delivered_at    TEXT,
+    closed_at       TEXT,
+    cancelled_at    TEXT,
+    expired_at      TEXT
+);
+INSERT INTO _tickets_new
+    (id, reservation_id, station_code, status, idempotency_key, note,
+     created_at, delivered_at, closed_at, cancelled_at, expired_at)
+    SELECT id, reservation_id, station_code, status, idempotency_key, note,
+           created_at, delivered_at, closed_at, cancelled_at, expired_at
+      FROM pickup_tickets;
+DROP TABLE pickup_tickets;
+ALTER TABLE _tickets_new RENAME TO pickup_tickets;
 COMMIT;
 """
 
@@ -355,9 +494,39 @@ class Database:
                 "SELECT sql FROM sqlite_master"
                 " WHERE type='table' AND name='boxes'"
             ).fetchone()
-            # 旧版本 boxes 表的 CHECK 缺少借箱新状态，先无损重建
-            if row is not None and row[0] and "LOCKED" not in row[0]:
-                self._conn.executescript(_BOXES_MIGRATION)
+            resign = False
+            pt = self._conn.execute(
+                "SELECT sql FROM sqlite_master"
+                " WHERE type='table' AND name='pickup_tickets'"
+            ).fetchone()
+            if pt is not None and pt[0]:
+                norm = " ".join(pt[0].split())
+                resign = (
+                    "reservation_id TEXT NOT NULL UNIQUE" in norm
+                    or "reservation_id TEXT UNIQUE" in norm
+                    or "UNIQUE (reservation_id)" in norm
+                )
+            rebuild_boxes = bool(
+                row is not None and row[0] and (
+                    "LOCKED" not in row[0] or "DISABLED" not in row[0]
+                )
+            )
+            # 表重建期间必须关闭外键强制（billing_corrections 等表引用
+            # pickup_tickets；SQLite 在事务内不能切换该 PRAGMA）。
+            if rebuild_boxes or resign:
+                self._conn.execute("PRAGMA foreign_keys=OFF")
+            try:
+                # 旧版本 boxes 表的 CHECK 缺少借箱/停用新状态，先无损重建
+                if rebuild_boxes:
+                    self._conn.executescript(_BOXES_MIGRATION)
+
+                # 旧库 pickup_tickets.reservation_id 的列级 UNIQUE 无法让
+                # 失票后的预约用新票号重签；重建表并移除该约束。
+                if resign:
+                    self._conn.executescript(_TICKETS_RESIGN_MIGRATION)
+            finally:
+                if rebuild_boxes or resign:
+                    self._conn.execute("PRAGMA foreign_keys=ON")
 
             # 旧库 correction_events 没有借箱关联列；必须在执行 SCHEMA
             # （其中有引用这两列的索引）之前先补列，否则建索引会失败。
@@ -380,6 +549,11 @@ class Database:
                 if "ticket_id" not in cols:
                     self._conn.execute(
                         "ALTER TABLE correction_events ADD COLUMN ticket_id TEXT"
+                    )
+                if "work_order_id" not in cols:
+                    self._conn.execute(
+                        "ALTER TABLE correction_events"
+                        " ADD COLUMN work_order_id TEXT"
                     )
 
             self._conn.executescript(SCHEMA)

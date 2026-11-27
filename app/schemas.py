@@ -6,7 +6,8 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field, field_validator
 
 BoxState = Literal[
-    "AVAILABLE", "IN_TRANSIT", "MISSING", "RETURNING", "LOCKED", "LENT"
+    "AVAILABLE", "IN_TRANSIT", "MISSING", "RETURNING", "LOCKED", "LENT",
+    "DISABLED"
 ]
 ManifestStatus = Literal["IN_TRANSIT", "OPENED", "CLOSED"]
 LineStatus = Literal[
@@ -161,6 +162,35 @@ class CrossConfirmIn(BaseModel):
     reason: str = Field(..., min_length=1, description="调度更正理由，必填")
 
 
+# ---------------- 维修停用工单 ----------------
+
+class RepairDisableIn(BaseModel):
+    work_order_no: str = Field(..., description="维修工单号（业务唯一）")
+    box_codes: list[str] = Field(
+        min_length=1, description="本次登记停用的箱号"
+    )
+    reason: str = Field(..., min_length=1, description="停用原因，必填")
+
+    _v_no = field_validator("work_order_no")(_nonempty)
+    _v_reason = field_validator("reason")(_nonempty)
+
+
+class RepairAcceptIn(BaseModel):
+    work_order_no: str
+    box_code: str
+    station_code: Optional[str] = Field(
+        default=None, description="验收确认在站的站点；站点端以鉴权头为准"
+    )
+    note: Optional[str] = None
+
+    _v_no = field_validator("work_order_no")(_nonempty)
+    _v_box = field_validator("box_code")(_nonempty)
+
+
+class ReservationRebookIn(BaseModel):
+    reason: Optional[str] = None
+
+
 # ---------------- 响应 ----------------
 
 class StationOut(BaseModel):
@@ -249,6 +279,10 @@ class AvailabilityOut(BaseModel):
         description="保证所有有效预约仍可兑现时，一次普通发运最多可移出的箱数",
     )
     shippable_boxes: list[str] = Field(default_factory=list)
+    disabled_count: int = Field(
+        default=0, description="维修停用、不计入可用量的箱数"
+    )
+    disabled_boxes: list[str] = Field(default_factory=list)
     # 同值别名，兼容不同命名
     free_count: int = 0
     shippable_count: int = 0
@@ -276,6 +310,7 @@ class EventOut(BaseModel):
     created_at: str
     reservation_id: Optional[str] = None
     ticket_id: Optional[str] = None
+    work_order_id: Optional[str] = None
 
 
 class ActionResult(BaseModel):
